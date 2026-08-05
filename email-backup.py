@@ -424,7 +424,10 @@ def response_value(client: imaplib.IMAP4, name: str) -> str | None:
 
 
 def search_uids(
-    client: imaplib.IMAP4, uidnext: str | None, chunk_size: int = 2_000
+    client: imaplib.IMAP4,
+    uidnext: str | None,
+    chunk_size: int = 2_000,
+    range_delay_seconds: float = 0.25,
 ) -> list[str]:
     """List UIDs in bounded ranges so large mailboxes cannot exceed line limits."""
     if not uidnext or not uidnext.isdigit():
@@ -453,6 +456,8 @@ def search_uids(
             )
         raw_uids = b" ".join(item for item in response or [] if isinstance(item, bytes))
         uids.extend(item.decode("ascii") for item in raw_uids.split())
+        if range_delay_seconds and last_uid < final_uid:
+            time.sleep(range_delay_seconds)
     if any(not uid.isdigit() for uid in uids):
         raise RuntimeError("Server returned an invalid message UID")
     return uids
