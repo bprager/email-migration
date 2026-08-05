@@ -28,6 +28,13 @@ class FakeImap:
         values = {"UIDVALIDITY": b"42", "UIDNEXT": b"4"}
         return name, [values[name]]
 
+    def fetch(self, sequence, query):
+        del sequence, query
+        if not self.messages:
+            return "OK", [b""]
+        first_uid = min(self.messages, key=int)
+        return "OK", [f"1 (UID {first_uid})".encode("ascii")]
+
     def uid(self, command, *args):
         if command == "SEARCH":
             first_uid, last_uid = map(int, args[-1].split(":"))

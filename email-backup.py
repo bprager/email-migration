@@ -432,7 +432,19 @@ def search_uids(
 
     uids: list[str] = []
     final_uid = max(0, int(uidnext) - 1)
-    for first_uid in range(1, final_uid + 1, chunk_size):
+    if final_uid == 0:
+        return uids
+
+    status, response = client.fetch("1", "(UID)")
+    if status != "OK":
+        raise RuntimeError("IMAP FETCH failed while locating the first UID")
+    metadata = b" ".join(item for item in response or [] if isinstance(item, bytes))
+    first_match = re.search(rb"\bUID\s+(\d+)\b", metadata, re.IGNORECASE)
+    if not first_match:
+        return uids
+    lowest_uid = int(first_match.group(1))
+
+    for first_uid in range(lowest_uid, final_uid + 1, chunk_size):
         last_uid = min(first_uid + chunk_size - 1, final_uid)
         status, response = client.uid("SEARCH", None, "UID", f"{first_uid}:{last_uid}")  # type: ignore[arg-type]
         if status != "OK":
