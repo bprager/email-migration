@@ -1,0 +1,160 @@
+import imaplib
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_PATH = Path(__file__).with_name("email-backup.py")
+SPEC = importlib.util.spec_from_file_location("email_backup", SCRIPT_PATH)
+assert SPEC and SPEC.loader
+email_backup = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = email_backup
+SPEC.loader.exec_module(email_backup)
+
+
+class FakeImap:
+    def __init__(self, messages, interrupt_on_uid=None):
+        self.messages = messages
+        self.interrupt_on_uid = interrupt_on_uid
+        self.fetches = []
+        self.selected = None
+
+    def select(self, mailbox, readonly=False):
+        self.selected = (mailbox, readonly)
+        return "OK", [str(len(self.messages)).encode("ascii")]
+
+    def response(self, name):
+        values = {"UIDVALIDITY": b"42", "UIDNEXT": b"4"}
+        return name, [values[name]]
+
+    def uid(self, command, *args):
+        if command == "SEARCH":
+            return "OK", [b" ".join(uid.encode("ascii") for uid in self.messages)]
+        if command == "FETCH":
+            uid = args[0]
+            self.fetches.append(uid)
+            if uid == self.interrupt_on_uid:
+                raise imaplib.IMAP4.abort("simulated disconnect")
+            body = self.messages[uid]
+            metadata = (
+                f"1 (UID {uid} RFC822.SIZE {len(body)} BODY[] {{{len(body)}}}".encode()
+            )
+            return "OK", [(metadata, body), b")"]
+        raise AssertionError(f"Unexpected command: {command}")
+
+
+def make_config(archive_dir):
+    return email_backup.Config(
+        host="imap.example.test",
+        username="person@example.test",
+        password="secret",
+        port=993,
+        use_ssl=True,
+        archive_dir=archive_dir,
+        folders=None,
+        mark_as_seen=False,
+        timeout_seconds=10,
+        delay_seconds=0,
+        retry_attempts=3,
+        retry_delay_seconds=0,
+        verify_existing_checksums=False,
+    )
+
+
+class EmailBackupTests(unittest.TestCase):
+    def test_modified_utf7_round_trip(self):
+        for name in ["INBOX", "Projects & Plans", "Reise/Österreich", "日本語"]:
+            encoded = email_backup.encode_modified_utf7(name)
+            self.assertEqual(email_backup.decode_modified_utf7(encoded), name)
+
+    def test_list_response_parses_quoted_mailbox(self):
+        mailbox = email_backup.parse_imap_list_response(
+            rb'(\HasNoChildren \Sent) "/" "Sent Items"', subscribed=True
+        )
+        self.assertEqual(
+            mailbox,
+            email_backup.MailboxInfo(
+                name="Sent Items",
+                delimiter="/",
+                flags=[r"\HasNoChildren", r"\Sent"],
+                subscribed=True,
+            ),
+        )
+
+    def test_interrupted_download_resumes_at_next_message(self):
+        messages = {
+            "1": b"From: one@example.test\r\n\r\nFirst",
+            "2": b"From: two@example.test\r\n\r\nSecond",
+            "3": b"From: three@example.test\r\n\r\nThird",
+        }
+        mailbox = email_backup.MailboxInfo("INBOX", "/", [], True)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = make_config(Path(temporary_directory))
+            interrupted_client = FakeImap(messages, interrupt_on_uid="2")
+            with self.assertRaises(imaplib.IMAP4.abort):
+                email_backup.archive_mailbox(interrupted_client, config, mailbox)
+            self.assertEqual(interrupted_client.fetches, ["1", "2"])
+
+            resumed_client = FakeImap(messages)
+            downloaded, skipped = email_backup.archive_mailbox(
+                resumed_client, config, mailbox
+            )
+            self.assertEqual(resumed_client.fetches, ["2", "3"])
+            self.assertEqual((downloaded, skipped), (2, 1))
+
+            mailbox_root = email_backup.mailbox_directory(
+                config.archive_dir / "mailboxes", mailbox
+            )
+            message_root = mailbox_root / "uidvalidity-42" / "messages"
+            for uid, contents in messages.items():
+                self.assertEqual((message_root / f"{uid}.eml").read_bytes(), contents)
+
+            journal = mailbox_root / "uidvalidity-42" / "messages.jsonl"
+            self.assertEqual(len(journal.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_saved_file_without_journal_is_recovered(self):
+        messages = {"1": b"From: saved@example.test\r\n\r\nAlready saved"}
+        mailbox = email_backup.MailboxInfo("INBOX", "/", [], True)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = make_config(Path(temporary_directory))
+            mailbox_root = email_backup.mailbox_directory(
+                config.archive_dir / "mailboxes", mailbox
+            )
+            message_path = mailbox_root / "uidvalidity-42" / "messages" / "1.eml"
+            message_path.parent.mkdir(parents=True)
+            message_path.write_bytes(messages["1"])
+
+            client = FakeImap(messages)
+            downloaded, skipped = email_backup.archive_mailbox(client, config, mailbox)
+            self.assertEqual(client.fetches, [])
+            self.assertEqual((downloaded, skipped), (0, 1))
+
+    def test_truncated_journal_does_not_hide_later_progress(self):
+        first_messages = {"1": b"First"}
+        mailbox = email_backup.MailboxInfo("INBOX", "/", [], True)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = make_config(Path(temporary_directory))
+            email_backup.archive_mailbox(FakeImap(first_messages), config, mailbox)
+            mailbox_root = email_backup.mailbox_directory(
+                config.archive_dir / "mailboxes", mailbox
+            )
+            journal = mailbox_root / "uidvalidity-42" / "messages.jsonl"
+            with journal.open("ab") as handle:
+                handle.write(b'{"uid": "interrupted')
+
+            all_messages = {"1": b"First", "2": b"Second"}
+            resumed_client = FakeImap(all_messages)
+            email_backup.archive_mailbox(resumed_client, config, mailbox)
+            self.assertEqual(resumed_client.fetches, ["2"])
+
+            final_client = FakeImap(all_messages)
+            downloaded, skipped = email_backup.archive_mailbox(
+                final_client, config, mailbox
+            )
+            self.assertEqual(final_client.fetches, [])
+            self.assertEqual((downloaded, skipped), (0, 2))
+
+
+if __name__ == "__main__":
+    unittest.main()

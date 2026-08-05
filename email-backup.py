@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+
+"""Archive an IMAP account as original RFC 822 ``.eml`` files.
+
+Downloads are checkpointed after every message. Re-running the script skips
+completed messages, recovers files saved immediately before an interruption,
+and safely downloads any incomplete message again.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import imaplib
+import json
+import logging
+import os
+import re
+import signal
+import ssl
+import sys
+import time
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, BinaryIO
+
+LOGGER = logging.getLogger("imap-archive")
+
+
+@dataclass(frozen=True)
+class Config:
+    host: str
+    username: str
+    password: str
+    port: int
+    use_ssl: bool
+    archive_dir: Path
+    folders: list[str] | None
+    mark_as_seen: bool
+    timeout_seconds: int
+    delay_seconds: float
+    retry_attempts: int
+    retry_delay_seconds: float
+    verify_existing_checksums: bool
+
+
+@dataclass(frozen=True)
+class MailboxInfo:
+    name: str
+    delimiter: str | None
+    flags: list[str]
+    subscribed: bool
+
+
+@dataclass(frozen=True)
+class MessageRecord:
+    mailbox: str
+    uidvalidity: str
+    uid: str
+    filename: str
+    sha256: str
+    size_bytes: int
+    archived_at: str
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def load_env_file(path: Path = Path(".env")) -> None:
+    """Load a simple dotenv file without making a third-party package mandatory."""
+    if not path.is_file():
+        return
+
+    for line_number, raw_line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            raise ValueError(f"Invalid .env line {line_number}: expected NAME=VALUE")
+
+        name, value = line.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(f"Invalid variable name on .env line {line_number}")
+
+        if len(value) >= 2 and value[0] == value[-1] == "'":
+            value = value[1:-1]
+        elif len(value) >= 2 and value[0] == value[-1] == '"':
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid quoted value on .env line {line_number}"
+                ) from exc
+        else:
+            value = re.sub(r"\s+#.*$", "", value).rstrip()
+
+        os.environ.setdefault(name, value)
+
+
+def required_env(name: str) -> str:
+    value = os.getenv(name)
+    if not value:
+        raise ValueError(f"Required environment variable is missing: {name}")
+    return value
+
+
+def env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be true or false, not {value!r}")
+
+
+def env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw_value = os.getenv(name, str(default))
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a whole number") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}")
+    return value
+
+
+def env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    raw_value = os.getenv(name, str(default))
+    try:
+        value = float(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}")
+    return value
+
+
+def load_config() -> Config:
+    load_env_file()
+    folders_value = os.getenv("IMAP_FOLDERS", "").strip()
+    folders = (
+        [item.strip() for item in folders_value.split(",") if item.strip()]
+        if folders_value
+        else None
+    )
+    use_ssl = env_bool("IMAP_USE_SSL", True)
+    return Config(
+        host=required_env("IMAP_HOST"),
+        username=required_env("IMAP_USERNAME"),
+        password=required_env("IMAP_PASSWORD"),
+        port=env_int("IMAP_PORT", 993 if use_ssl else 143, 1),
+        use_ssl=use_ssl,
+        archive_dir=Path(os.getenv("ARCHIVE_DIR", "./email-archive")).expanduser(),
+        folders=folders,
+        mark_as_seen=env_bool("IMAP_MARK_AS_SEEN", False),
+        timeout_seconds=env_int("IMAP_TIMEOUT_SECONDS", 60, 1),
+        delay_seconds=env_float("DOWNLOAD_DELAY_SECONDS", 0.0),
+        retry_attempts=env_int("IMAP_RETRY_ATTEMPTS", 3, 1),
+        retry_delay_seconds=env_float("IMAP_RETRY_DELAY_SECONDS", 5.0),
+        verify_existing_checksums=env_bool("VERIFY_EXISTING_CHECKSUMS", False),
+    )
+
+
+def safe_path_component(value: str) -> str:
+    value = re.sub(r"[\x00-\x1f\x7f]", "_", value.strip())
+    value = re.sub(r'[<>:"/\\|?*]', "_", value)
+    value = re.sub(r"\s+", " ", value).strip(" .")
+    if not value:
+        return "_unnamed"
+    return value[:180]
+
+
+def split_mailbox_path(mailbox_name: str, delimiter: str | None) -> list[str]:
+    parts = mailbox_name.split(delimiter) if delimiter else [mailbox_name]
+    return [safe_path_component(part) for part in parts] or ["_unnamed"]
+
+
+def mailbox_directory(mailboxes_root: Path, mailbox: MailboxInfo) -> Path:
+    parts = split_mailbox_path(mailbox.name, mailbox.delimiter)
+    name_hash = hashlib.sha256(mailbox.name.encode("utf-8")).hexdigest()[:10]
+    parts[-1] = f"{parts[-1]}--{name_hash}"
+    return mailboxes_root.joinpath(*parts)
+
+
+def decode_modified_utf7(value: bytes) -> str:
+    """Decode the modified UTF-7 used for IMAP mailbox names."""
+    result: list[str] = []
+    index = 0
+    while index < len(value):
+        if value[index : index + 1] != b"&":
+            end = value.find(b"&", index)
+            if end == -1:
+                end = len(value)
+            result.append(value[index:end].decode("ascii"))
+            index = end
+            continue
+        end = value.find(b"-", index)
+        if end == -1:
+            raise ValueError("Malformed modified UTF-7 mailbox name")
+        encoded = value[index + 1 : end]
+        if not encoded:
+            result.append("&")
+        else:
+            padding = b"=" * (-len(encoded) % 4)
+            try:
+                decoded = base64.b64decode(encoded.replace(b",", b"/") + padding)
+                result.append(decoded.decode("utf-16-be"))
+            except (binascii.Error, UnicodeDecodeError) as exc:
+                raise ValueError("Malformed modified UTF-7 mailbox name") from exc
+        index = end + 1
+    return "".join(result)
+
+
+def encode_modified_utf7(value: str) -> bytes:
+    """Encode a mailbox name for an IMAP command."""
+    result = bytearray()
+    unicode_buffer: list[str] = []
+
+    def flush_buffer() -> None:
+        if not unicode_buffer:
+            return
+        raw = "".join(unicode_buffer).encode("utf-16-be")
+        encoded = base64.b64encode(raw).rstrip(b"=").replace(b"/", b",")
+        result.extend(b"&" + encoded + b"-")
+        unicode_buffer.clear()
+
+    for character in value:
+        codepoint = ord(character)
+        if 0x20 <= codepoint <= 0x7E:
+            flush_buffer()
+            result.extend(b"&-" if character == "&" else character.encode("ascii"))
+        else:
+            unicode_buffer.append(character)
+    flush_buffer()
+    return bytes(result)
+
+
+def quote_mailbox_name(value: str) -> str:
+    encoded = encode_modified_utf7(value)
+    quoted = b'"' + encoded.replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
+    return quoted.decode("ascii")
+
+
+def _unquote_imap_bytes(value: bytes) -> bytes:
+    if len(value) >= 2 and value[:1] == value[-1:] == b'"':
+        value = value[1:-1]
+        value = re.sub(rb"\\(.)", rb"\1", value)
+    return value
+
+
+def parse_imap_list_response(line: bytes, subscribed: bool) -> MailboxInfo | None:
+    match = re.match(
+        rb"^\((?P<flags>[^)]*)\)\s+"
+        rb'(?P<delimiter>NIL|"(?:[^"\\]|\\.)*")\s+'
+        rb"(?P<name>.+)$",
+        line.strip(),
+    )
+    if not match:
+        LOGGER.warning("Could not parse mailbox response: %r", line)
+        return None
+
+    flags_raw = match.group("flags").strip()
+    flags = [item.decode("ascii", "replace") for item in flags_raw.split()]
+    delimiter_raw = match.group("delimiter")
+    delimiter = (
+        None
+        if delimiter_raw.upper() == b"NIL"
+        else _unquote_imap_bytes(delimiter_raw).decode("ascii", "replace")
+    )
+    try:
+        name = decode_modified_utf7(_unquote_imap_bytes(match.group("name").strip()))
+    except (UnicodeDecodeError, ValueError) as exc:
+        LOGGER.warning("Could not decode mailbox response %r: %s", line, exc)
+        return None
+    return MailboxInfo(
+        name=name, delimiter=delimiter, flags=flags, subscribed=subscribed
+    )
+
+
+def get_mailbox_responses(client: imaplib.IMAP4, command: str) -> list[bytes]:
+    if command == "LIST":
+        status, response = client.list()
+    elif command == "LSUB":
+        status, response = client.lsub()
+    else:
+        raise ValueError(f"Unsupported IMAP command: {command}")
+    if status != "OK":
+        raise RuntimeError(f"IMAP {command} command failed")
+    return [item for item in response or [] if isinstance(item, bytes) and item]
+
+
+def list_mailboxes(client: imaplib.IMAP4) -> list[MailboxInfo]:
+    subscribed_names: set[str] = set()
+    try:
+        for line in get_mailbox_responses(client, "LSUB"):
+            mailbox = parse_imap_list_response(line, subscribed=True)
+            if mailbox:
+                subscribed_names.add(mailbox.name)
+    except (imaplib.IMAP4.error, RuntimeError) as exc:
+        LOGGER.warning("Could not retrieve subscriptions: %s", exc)
+
+    mailboxes: list[MailboxInfo] = []
+    for line in get_mailbox_responses(client, "LIST"):
+        mailbox = parse_imap_list_response(line, subscribed=False)
+        if mailbox:
+            mailboxes.append(
+                MailboxInfo(
+                    name=mailbox.name,
+                    delimiter=mailbox.delimiter,
+                    flags=mailbox.flags,
+                    subscribed=mailbox.name in subscribed_names,
+                )
+            )
+    return mailboxes
+
+
+def atomic_write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".part")
+    with temporary_path.open("w", encoding="utf-8") as handle:
+        json.dump(value, handle, indent=2, ensure_ascii=False, sort_keys=True)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary_path, path)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def load_journal(path: Path) -> dict[str, MessageRecord]:
+    records: dict[str, MessageRecord] = {}
+    if not path.exists():
+        return records
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            try:
+                data = json.loads(line)
+                record = MessageRecord(**data)
+            except (json.JSONDecodeError, TypeError) as exc:
+                LOGGER.warning(
+                    "Ignoring incomplete journal line %s in %s: %s",
+                    line_number,
+                    path,
+                    exc,
+                )
+                continue
+            records[record.uid] = record
+    return records
+
+
+def close_incomplete_journal_line(path: Path) -> None:
+    """Keep a crash-truncated record from swallowing the next appended record."""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with path.open("rb+") as handle:
+        handle.seek(-1, os.SEEK_END)
+        if handle.read(1) == b"\n":
+            return
+        handle.seek(0, os.SEEK_END)
+        handle.write(b"\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def append_journal(handle: BinaryIO, record: MessageRecord) -> None:
+    line = (
+        json.dumps(asdict(record), ensure_ascii=False, sort_keys=True).encode("utf-8")
+        + b"\n"
+    )
+    handle.write(line)
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def response_value(client: imaplib.IMAP4, name: str) -> str | None:
+    status, values = client.response(name)
+    if status != name or not values:
+        return None
+    for value in values:
+        if isinstance(value, bytes) and value:
+            return value.decode("ascii", "replace")
+    return None
+
+
+def search_uids(client: imaplib.IMAP4) -> list[str]:
+    status, response = client.uid("SEARCH", None, "ALL")  # type: ignore[arg-type]
+    if status != "OK":
+        raise RuntimeError("IMAP UID SEARCH failed")
+    raw_uids = b" ".join(item for item in response or [] if isinstance(item, bytes))
+    uids = [item.decode("ascii") for item in raw_uids.split()]
+    if any(not uid.isdigit() for uid in uids):
+        raise RuntimeError("Server returned an invalid message UID")
+    return uids
+
+
+def fetch_message(client: imaplib.IMAP4, uid: str, mark_as_seen: bool) -> bytes:
+    body_item = "BODY[]" if mark_as_seen else "BODY.PEEK[]"
+    status, response = client.uid("FETCH", uid, f"(UID RFC822.SIZE {body_item})")
+    if status != "OK":
+        raise RuntimeError(f"IMAP FETCH failed for UID {uid}")
+    for item in response or []:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
+            metadata = item[0] if isinstance(item[0], bytes) else b""
+            uid_match = re.search(rb"\bUID\s+(\d+)\b", metadata, re.IGNORECASE)
+            if uid_match and uid_match.group(1).decode("ascii") != uid:
+                continue
+            return item[1]
+    raise RuntimeError(f"Server returned no message body for UID {uid}")
+
+
+def existing_file_is_complete(
+    path: Path, record: MessageRecord, verify_checksum: bool
+) -> bool:
+    try:
+        if path.stat().st_size != record.size_bytes:
+            return False
+    except FileNotFoundError:
+        return False
+    return not verify_checksum or sha256_file(path) == record.sha256
+
+
+def save_message(path: Path, contents: bytes) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".part")
+    digest = hashlib.sha256(contents).hexdigest()
+    with temporary_path.open("wb") as handle:
+        handle.write(contents)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary_path, path)
+    return digest
+
+
+def archive_mailbox(
+    client: imaplib.IMAP4, config: Config, mailbox: MailboxInfo
+) -> tuple[int, int]:
+    if any(flag.lower() == r"\noselect" for flag in mailbox.flags):
+        LOGGER.info("Skipping non-selectable mailbox %s", mailbox.name)
+        return 0, 0
+
+    status, _ = client.select(
+        quote_mailbox_name(mailbox.name), readonly=not config.mark_as_seen
+    )
+    if status != "OK":
+        raise RuntimeError(f"Could not select mailbox {mailbox.name!r}")
+
+    uidvalidity = response_value(client, "UIDVALIDITY")
+    if not uidvalidity or not uidvalidity.isdigit():
+        raise RuntimeError(
+            f"Mailbox {mailbox.name!r} did not provide a valid UIDVALIDITY"
+        )
+    uidnext = response_value(client, "UIDNEXT")
+
+    mailbox_root = mailbox_directory(config.archive_dir / "mailboxes", mailbox)
+    version_root = mailbox_root / f"uidvalidity-{uidvalidity}"
+    messages_root = version_root / "messages"
+    journal_path = version_root / "messages.jsonl"
+    close_incomplete_journal_line(journal_path)
+    records = load_journal(journal_path)
+    uids = search_uids(client)
+
+    atomic_write_json(
+        mailbox_root / "mailbox.json",
+        {
+            **asdict(mailbox),
+            "local_directory": str(mailbox_root.relative_to(config.archive_dir)),
+            "current_uidvalidity": uidvalidity,
+            "uidnext": uidnext,
+            "message_count": len(uids),
+            "updated_at": utc_now(),
+        },
+    )
+
+    downloaded = 0
+    skipped = 0
+    version_root.mkdir(parents=True, exist_ok=True)
+    with journal_path.open("ab") as journal:
+        for position, uid in enumerate(uids, start=1):
+            message_path = messages_root / f"{uid}.eml"
+            record = records.get(uid)
+            if record and existing_file_is_complete(
+                message_path, record, config.verify_existing_checksums
+            ):
+                skipped += 1
+                continue
+
+            if message_path.is_file() and record is None:
+                recovered_record = MessageRecord(
+                    mailbox=mailbox.name,
+                    uidvalidity=uidvalidity,
+                    uid=uid,
+                    filename=str(message_path.relative_to(config.archive_dir)),
+                    sha256=sha256_file(message_path),
+                    size_bytes=message_path.stat().st_size,
+                    archived_at=utc_now(),
+                )
+                append_journal(journal, recovered_record)
+                records[uid] = recovered_record
+                skipped += 1
+                LOGGER.info("Recovered saved UID %s without downloading it again", uid)
+                continue
+
+            contents = fetch_message(client, uid, config.mark_as_seen)
+            checksum = save_message(message_path, contents)
+            new_record = MessageRecord(
+                mailbox=mailbox.name,
+                uidvalidity=uidvalidity,
+                uid=uid,
+                filename=str(message_path.relative_to(config.archive_dir)),
+                sha256=checksum,
+                size_bytes=len(contents),
+                archived_at=utc_now(),
+            )
+            append_journal(journal, new_record)
+            records[uid] = new_record
+            downloaded += 1
+            LOGGER.info(
+                "%s: saved UID %s (%s/%s)", mailbox.name, uid, position, len(uids)
+            )
+            if config.delay_seconds:
+                time.sleep(config.delay_seconds)
+    return downloaded, skipped
+
+
+def connect(config: Config) -> imaplib.IMAP4:
+    if config.use_ssl:
+        client: imaplib.IMAP4 = imaplib.IMAP4_SSL(
+            config.host,
+            config.port,
+            ssl_context=ssl.create_default_context(),
+            timeout=config.timeout_seconds,
+        )
+    else:
+        client = imaplib.IMAP4(config.host, config.port, timeout=config.timeout_seconds)
+    status, _ = client.login(config.username, config.password)
+    if status != "OK":
+        raise RuntimeError("IMAP login failed")
+    return client
+
+
+def selected_mailboxes(
+    config: Config, mailboxes: Iterable[MailboxInfo]
+) -> list[MailboxInfo]:
+    available = list(mailboxes)
+    if config.folders is None:
+        return available
+    by_name = {mailbox.name: mailbox for mailbox in available}
+    missing = [name for name in config.folders if name not in by_name]
+    if missing:
+        raise ValueError(
+            "Requested mailbox folders were not found: " + ", ".join(missing)
+        )
+    return [by_name[name] for name in config.folders]
+
+
+def archive_once(config: Config) -> tuple[int, int]:
+    config.archive_dir.mkdir(parents=True, exist_ok=True)
+    client = connect(config)
+    try:
+        mailboxes = selected_mailboxes(config, list_mailboxes(client))
+        atomic_write_json(
+            config.archive_dir / "archive.json",
+            {
+                "format_version": 1,
+                "host": config.host,
+                "username": config.username,
+                "mailboxes": [asdict(mailbox) for mailbox in mailboxes],
+                "updated_at": utc_now(),
+            },
+        )
+        downloaded = 0
+        skipped = 0
+        for mailbox in mailboxes:
+            new_count, skipped_count = archive_mailbox(client, config, mailbox)
+            downloaded += new_count
+            skipped += skipped_count
+        return downloaded, skipped
+    finally:
+        try:
+            client.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
+
+
+def run_with_retries(config: Config) -> tuple[int, int]:
+    for attempt in range(1, config.retry_attempts + 1):
+        try:
+            return archive_once(config)
+        except (imaplib.IMAP4.abort, OSError, TimeoutError) as exc:
+            if attempt == config.retry_attempts:
+                raise
+            LOGGER.warning(
+                "Connection interrupted (%s). Retrying in %.1f seconds (%s/%s)",
+                exc,
+                config.retry_delay_seconds,
+                attempt,
+                config.retry_attempts,
+            )
+            time.sleep(config.retry_delay_seconds)
+    raise AssertionError("unreachable")
+
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def _interrupt_handler(signum: int, frame: Any) -> None:
+    del signum, frame
+    raise KeyboardInterrupt
+
+
+def main() -> int:
+    configure_logging()
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _interrupt_handler)
+    try:
+        config = load_config()
+        downloaded, skipped = run_with_retries(config)
+    except KeyboardInterrupt:
+        LOGGER.warning(
+            "Backup interrupted. Run the same command to continue where it stopped."
+        )
+        return 130
+    except (ValueError, RuntimeError, imaplib.IMAP4.error, OSError) as exc:
+        LOGGER.error("Backup failed: %s", exc)
+        return 1
+    LOGGER.info(
+        "Backup complete: %s downloaded, %s already complete", downloaded, skipped
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
