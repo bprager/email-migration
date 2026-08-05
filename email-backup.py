@@ -423,12 +423,24 @@ def response_value(client: imaplib.IMAP4, name: str) -> str | None:
     return None
 
 
-def search_uids(client: imaplib.IMAP4) -> list[str]:
-    status, response = client.uid("SEARCH", None, "ALL")  # type: ignore[arg-type]
-    if status != "OK":
-        raise RuntimeError("IMAP UID SEARCH failed")
-    raw_uids = b" ".join(item for item in response or [] if isinstance(item, bytes))
-    uids = [item.decode("ascii") for item in raw_uids.split()]
+def search_uids(
+    client: imaplib.IMAP4, uidnext: str | None, chunk_size: int = 50_000
+) -> list[str]:
+    """List UIDs in bounded ranges so large mailboxes cannot exceed line limits."""
+    if not uidnext or not uidnext.isdigit():
+        raise RuntimeError("Mailbox did not provide a valid UIDNEXT")
+
+    uids: list[str] = []
+    final_uid = max(0, int(uidnext) - 1)
+    for first_uid in range(1, final_uid + 1, chunk_size):
+        last_uid = min(first_uid + chunk_size - 1, final_uid)
+        status, response = client.uid("SEARCH", None, "UID", f"{first_uid}:{last_uid}")  # type: ignore[arg-type]
+        if status != "OK":
+            raise RuntimeError(
+                f"IMAP UID SEARCH failed for range {first_uid}:{last_uid}"
+            )
+        raw_uids = b" ".join(item for item in response or [] if isinstance(item, bytes))
+        uids.extend(item.decode("ascii") for item in raw_uids.split())
     if any(not uid.isdigit() for uid in uids):
         raise RuntimeError("Server returned an invalid message UID")
     return uids
@@ -499,7 +511,7 @@ def archive_mailbox(
     journal_path = version_root / "messages.jsonl"
     close_incomplete_journal_line(journal_path)
     records = load_journal(journal_path)
-    uids = search_uids(client)
+    uids = search_uids(client, uidnext)
 
     atomic_write_json(
         mailbox_root / "mailbox.json",
