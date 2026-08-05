@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_PATH = Path(__file__).with_name("email-backup.py")
 SPEC = importlib.util.spec_from_file_location("email_backup", SCRIPT_PATH)
@@ -19,6 +20,7 @@ class FakeImap:
         self.interrupt_on_uid = interrupt_on_uid
         self.fetches = []
         self.selected = None
+        self.logged_out = False
 
     def select(self, mailbox, readonly=False):
         self.selected = (mailbox, readonly)
@@ -27,6 +29,10 @@ class FakeImap:
     def response(self, name):
         values = {"UIDVALIDITY": b"42", "UIDNEXT": b"4"}
         return name, [values[name]]
+
+    def logout(self):
+        self.logged_out = True
+        return "BYE", [b"Logged out"]
 
     def fetch(self, sequence, query):
         del query
@@ -82,8 +88,30 @@ def make_config(
 class EmailBackupTests(unittest.TestCase):
     def test_uid_search_is_split_into_bounded_ranges(self):
         client = FakeImap({"1": b"one", "50000": b"two", "50001": b"three"})
-        uids = email_backup.search_uids(client, 3, chunk_size=2)
+        uids = email_backup.search_uids(client, 1, 3, chunk_size=2)
         self.assertEqual(uids, ["1", "50000", "50001"])
+
+    def test_large_mailbox_enumeration_rotates_connections(self):
+        messages = {str(uid): str(uid).encode() for uid in range(1, 7)}
+        main_client = FakeImap(messages)
+        rotated_clients = [FakeImap(messages) for _ in range(3)]
+        mailbox = email_backup.MailboxInfo("INBOX", "/", [], True)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = make_config(Path(temporary_directory))
+            with mock.patch.object(
+                email_backup, "connect", side_effect=rotated_clients
+            ) as connect_mock:
+                uids = email_backup.enumerate_uids(
+                    main_client,
+                    config,
+                    mailbox,
+                    message_count=6,
+                    sequences_per_connection=2,
+                )
+
+        self.assertEqual(uids, list(messages))
+        self.assertEqual(connect_mock.call_count, 3)
+        self.assertTrue(all(client.logged_out for client in rotated_clients))
 
     def test_modified_utf7_round_trip(self):
         for name in ["INBOX", "Projects & Plans", "Reise/Österreich", "日本語"]:

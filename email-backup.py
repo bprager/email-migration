@@ -425,18 +425,18 @@ def response_value(client: imaplib.IMAP4, name: str) -> str | None:
 
 def search_uids(
     client: imaplib.IMAP4,
-    message_count: int,
+    first_sequence: int,
+    last_sequence: int,
     chunk_size: int = 500,
 ) -> list[str]:
     """List UIDs as small FETCH responses so huge mailboxes remain supported."""
     uids: list[str] = []
-    for first_sequence in range(1, message_count + 1, chunk_size):
-        last_sequence = min(first_sequence + chunk_size - 1, message_count)
-        status, response = client.fetch(f"{first_sequence}:{last_sequence}", "(UID)")
+    for batch_start in range(first_sequence, last_sequence + 1, chunk_size):
+        batch_end = min(batch_start + chunk_size - 1, last_sequence)
+        status, response = client.fetch(f"{batch_start}:{batch_end}", "(UID)")
         if status != "OK":
             raise RuntimeError(
-                "IMAP FETCH failed while listing messages "
-                f"{first_sequence}:{last_sequence}"
+                f"IMAP FETCH failed while listing messages {batch_start}:{batch_end}"
             )
         for item in response or []:
             metadata = item[0] if isinstance(item, tuple) else item
@@ -447,6 +447,37 @@ def search_uids(
                 uids.append(match.group(1).decode("ascii"))
     if any(not uid.isdigit() for uid in uids):
         raise RuntimeError("Server returned an invalid message UID")
+    return uids
+
+
+def enumerate_uids(
+    client: imaplib.IMAP4,
+    config: Config,
+    mailbox: MailboxInfo,
+    message_count: int,
+    sequences_per_connection: int = 25_000,
+) -> list[str]:
+    if message_count <= sequences_per_connection:
+        return search_uids(client, 1, message_count)
+
+    uids: list[str] = []
+    for first_sequence in range(1, message_count + 1, sequences_per_connection):
+        last_sequence = min(
+            first_sequence + sequences_per_connection - 1, message_count
+        )
+        enumeration_client = connect(config)
+        try:
+            status, _ = enumeration_client.select(
+                quote_mailbox_name(mailbox.name), readonly=True
+            )
+            if status != "OK":
+                raise RuntimeError(f"Could not select mailbox {mailbox.name!r}")
+            uids.extend(search_uids(enumeration_client, first_sequence, last_sequence))
+        finally:
+            try:
+                enumeration_client.logout()
+            except (imaplib.IMAP4.error, OSError):
+                pass
     return uids
 
 
@@ -521,7 +552,7 @@ def archive_mailbox(
     journal_path = version_root / "messages.jsonl"
     close_incomplete_journal_line(journal_path)
     records = load_journal(journal_path)
-    uids = search_uids(client, message_count)
+    uids = enumerate_uids(client, config, mailbox, message_count)
 
     atomic_write_json(
         mailbox_root / "mailbox.json",
