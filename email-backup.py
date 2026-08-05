@@ -426,7 +426,7 @@ def response_value(client: imaplib.IMAP4, name: str) -> str | None:
 def search_uids(
     client: imaplib.IMAP4,
     message_count: int,
-    chunk_size: int = 5_000,
+    chunk_size: int = 500,
 ) -> list[str]:
     """List UIDs as small FETCH responses so huge mailboxes remain supported."""
     uids: list[str] = []
