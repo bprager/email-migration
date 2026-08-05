@@ -481,6 +481,38 @@ def enumerate_uids(
     return uids
 
 
+def reconnect_selected_mailbox(
+    client: imaplib.IMAP4,
+    config: Config,
+    mailbox: MailboxInfo,
+    expected_uidvalidity: str,
+) -> imaplib.IMAP4:
+    try:
+        client.logout()
+    except (imaplib.IMAP4.error, OSError):
+        pass
+
+    refreshed_client = connect(config)
+    try:
+        status, _ = refreshed_client.select(
+            quote_mailbox_name(mailbox.name), readonly=not config.mark_as_seen
+        )
+        if status != "OK":
+            raise RuntimeError(f"Could not select mailbox {mailbox.name!r}")
+        refreshed_uidvalidity = response_value(refreshed_client, "UIDVALIDITY")
+        if refreshed_uidvalidity != expected_uidvalidity:
+            raise RuntimeError(
+                f"Mailbox {mailbox.name!r} changed while it was being scanned"
+            )
+        return refreshed_client
+    except BaseException:
+        try:
+            refreshed_client.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
+        raise
+
+
 def fetch_message(client: imaplib.IMAP4, uid: str, mark_as_seen: bool) -> bytes:
     body_item = "BODY[]" if mark_as_seen else "BODY.PEEK[]"
     status, response = client.uid("FETCH", uid, f"(UID RFC822.SIZE {body_item})")
@@ -566,54 +598,74 @@ def archive_mailbox(
         },
     )
 
+    download_client = client
+    refreshed_connection = message_count > 25_000
+    if refreshed_connection:
+        download_client = reconnect_selected_mailbox(
+            client, config, mailbox, uidvalidity
+        )
+
     downloaded = 0
     skipped = 0
     version_root.mkdir(parents=True, exist_ok=True)
-    with journal_path.open("ab") as journal:
-        for position, uid in enumerate(uids, start=1):
-            message_path = messages_root / f"{uid}.eml"
-            record = records.get(uid)
-            if record and existing_file_is_complete(
-                message_path, record, config.verify_existing_checksums
-            ):
-                skipped += 1
-                continue
+    try:
+        with journal_path.open("ab") as journal:
+            for position, uid in enumerate(uids, start=1):
+                message_path = messages_root / f"{uid}.eml"
+                record = records.get(uid)
+                if record and existing_file_is_complete(
+                    message_path, record, config.verify_existing_checksums
+                ):
+                    skipped += 1
+                    continue
 
-            if message_path.is_file() and record is None:
-                recovered_record = MessageRecord(
+                if message_path.is_file() and record is None:
+                    recovered_record = MessageRecord(
+                        mailbox=mailbox.name,
+                        uidvalidity=uidvalidity,
+                        uid=uid,
+                        filename=str(message_path.relative_to(account_root)),
+                        sha256=sha256_file(message_path),
+                        size_bytes=message_path.stat().st_size,
+                        archived_at=utc_now(),
+                    )
+                    append_journal(journal, recovered_record)
+                    records[uid] = recovered_record
+                    skipped += 1
+                    LOGGER.info(
+                        "Recovered saved UID %s without downloading it again", uid
+                    )
+                    continue
+
+                contents = fetch_message(download_client, uid, config.mark_as_seen)
+                checksum = save_message(message_path, contents)
+                new_record = MessageRecord(
                     mailbox=mailbox.name,
                     uidvalidity=uidvalidity,
                     uid=uid,
                     filename=str(message_path.relative_to(account_root)),
-                    sha256=sha256_file(message_path),
-                    size_bytes=message_path.stat().st_size,
+                    sha256=checksum,
+                    size_bytes=len(contents),
                     archived_at=utc_now(),
                 )
-                append_journal(journal, recovered_record)
-                records[uid] = recovered_record
-                skipped += 1
-                LOGGER.info("Recovered saved UID %s without downloading it again", uid)
-                continue
-
-            contents = fetch_message(client, uid, config.mark_as_seen)
-            checksum = save_message(message_path, contents)
-            new_record = MessageRecord(
-                mailbox=mailbox.name,
-                uidvalidity=uidvalidity,
-                uid=uid,
-                filename=str(message_path.relative_to(account_root)),
-                sha256=checksum,
-                size_bytes=len(contents),
-                archived_at=utc_now(),
-            )
-            append_journal(journal, new_record)
-            records[uid] = new_record
-            downloaded += 1
-            LOGGER.info(
-                "%s: saved UID %s (%s/%s)", mailbox.name, uid, position, len(uids)
-            )
-            if config.delay_seconds:
-                time.sleep(config.delay_seconds)
+                append_journal(journal, new_record)
+                records[uid] = new_record
+                downloaded += 1
+                LOGGER.info(
+                    "%s: saved UID %s (%s/%s)",
+                    mailbox.name,
+                    uid,
+                    position,
+                    len(uids),
+                )
+                if config.delay_seconds:
+                    time.sleep(config.delay_seconds)
+    finally:
+        if refreshed_connection:
+            try:
+                download_client.logout()
+            except (imaplib.IMAP4.error, OSError):
+                pass
     return downloaded, skipped
 
 
@@ -652,9 +704,9 @@ def archive_once(config: Config) -> tuple[int, int]:
     account_root = config.account_archive_dir
     account_root.mkdir(parents=True, exist_ok=True)
     LOGGER.info("Backing up account %s to %s", config.account_name, account_root)
-    client = connect(config)
+    discovery_client = connect(config)
     try:
-        mailboxes = selected_mailboxes(config, list_mailboxes(client))
+        mailboxes = selected_mailboxes(config, list_mailboxes(discovery_client))
         atomic_write_json(
             account_root / "archive.json",
             {
@@ -666,18 +718,26 @@ def archive_once(config: Config) -> tuple[int, int]:
                 "updated_at": utc_now(),
             },
         )
-        downloaded = 0
-        skipped = 0
-        for mailbox in mailboxes:
-            new_count, skipped_count = archive_mailbox(client, config, mailbox)
-            downloaded += new_count
-            skipped += skipped_count
-        return downloaded, skipped
     finally:
         try:
-            client.logout()
+            discovery_client.logout()
         except (imaplib.IMAP4.error, OSError):
             pass
+
+    downloaded = 0
+    skipped = 0
+    for mailbox in mailboxes:
+        mailbox_client = connect(config)
+        try:
+            new_count, skipped_count = archive_mailbox(mailbox_client, config, mailbox)
+            downloaded += new_count
+            skipped += skipped_count
+        finally:
+            try:
+                mailbox_client.logout()
+            except (imaplib.IMAP4.error, OSError):
+                pass
+    return downloaded, skipped
 
 
 def run_with_retries(config: Config) -> tuple[int, int]:
