@@ -424,7 +424,7 @@ def response_value(client: imaplib.IMAP4, name: str) -> str | None:
 
 
 def search_uids(
-    client: imaplib.IMAP4, uidnext: str | None, chunk_size: int = 50_000
+    client: imaplib.IMAP4, uidnext: str | None, chunk_size: int = 5_000
 ) -> list[str]:
     """List UIDs in bounded ranges so large mailboxes cannot exceed line limits."""
     if not uidnext or not uidnext.isdigit():
