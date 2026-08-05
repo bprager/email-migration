@@ -29,11 +29,14 @@ class FakeImap:
         return name, [values[name]]
 
     def fetch(self, sequence, query):
-        del sequence, query
-        if not self.messages:
-            return "OK", [b""]
-        first_uid = min(self.messages, key=int)
-        return "OK", [f"1 (UID {first_uid})".encode("ascii")]
+        del query
+        first, last = map(int, sequence.split(":"))
+        ordered = sorted(self.messages, key=int)
+        selected = ordered[first - 1 : last]
+        return "OK", [
+            f"{position} (UID {uid})".encode("ascii")
+            for position, uid in enumerate(selected, start=first)
+        ]
 
     def uid(self, command, *args):
         if command == "SEARCH":
@@ -79,10 +82,7 @@ def make_config(
 class EmailBackupTests(unittest.TestCase):
     def test_uid_search_is_split_into_bounded_ranges(self):
         client = FakeImap({"1": b"one", "50000": b"two", "50001": b"three"})
-        client.response = lambda name: (name, [b"50002"])
-        uids = email_backup.search_uids(
-            client, "50002", chunk_size=50_000, range_delay_seconds=0
-        )
+        uids = email_backup.search_uids(client, 3, chunk_size=2)
         self.assertEqual(uids, ["1", "50000", "50001"])
 
     def test_modified_utf7_round_trip(self):

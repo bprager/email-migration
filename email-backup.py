@@ -425,39 +425,26 @@ def response_value(client: imaplib.IMAP4, name: str) -> str | None:
 
 def search_uids(
     client: imaplib.IMAP4,
-    uidnext: str | None,
-    chunk_size: int = 2_000,
-    range_delay_seconds: float = 0.25,
+    message_count: int,
+    chunk_size: int = 5_000,
 ) -> list[str]:
-    """List UIDs in bounded ranges so large mailboxes cannot exceed line limits."""
-    if not uidnext or not uidnext.isdigit():
-        raise RuntimeError("Mailbox did not provide a valid UIDNEXT")
-
+    """List UIDs as small FETCH responses so huge mailboxes remain supported."""
     uids: list[str] = []
-    final_uid = max(0, int(uidnext) - 1)
-    if final_uid == 0:
-        return uids
-
-    status, response = client.fetch("1", "(UID)")
-    if status != "OK":
-        raise RuntimeError("IMAP FETCH failed while locating the first UID")
-    metadata = b" ".join(item for item in response or [] if isinstance(item, bytes))
-    first_match = re.search(rb"\bUID\s+(\d+)\b", metadata, re.IGNORECASE)
-    if not first_match:
-        return uids
-    lowest_uid = int(first_match.group(1))
-
-    for first_uid in range(lowest_uid, final_uid + 1, chunk_size):
-        last_uid = min(first_uid + chunk_size - 1, final_uid)
-        status, response = client.uid("SEARCH", None, "UID", f"{first_uid}:{last_uid}")  # type: ignore[arg-type]
+    for first_sequence in range(1, message_count + 1, chunk_size):
+        last_sequence = min(first_sequence + chunk_size - 1, message_count)
+        status, response = client.fetch(f"{first_sequence}:{last_sequence}", "(UID)")
         if status != "OK":
             raise RuntimeError(
-                f"IMAP UID SEARCH failed for range {first_uid}:{last_uid}"
+                "IMAP FETCH failed while listing messages "
+                f"{first_sequence}:{last_sequence}"
             )
-        raw_uids = b" ".join(item for item in response or [] if isinstance(item, bytes))
-        uids.extend(item.decode("ascii") for item in raw_uids.split())
-        if range_delay_seconds and last_uid < final_uid:
-            time.sleep(range_delay_seconds)
+        for item in response or []:
+            metadata = item[0] if isinstance(item, tuple) else item
+            if not isinstance(metadata, bytes):
+                continue
+            match = re.search(rb"\bUID\s+(\d+)\b", metadata, re.IGNORECASE)
+            if match:
+                uids.append(match.group(1).decode("ascii"))
     if any(not uid.isdigit() for uid in uids):
         raise RuntimeError("Server returned an invalid message UID")
     return uids
@@ -508,7 +495,7 @@ def archive_mailbox(
         LOGGER.info("Skipping non-selectable mailbox %s", mailbox.name)
         return 0, 0
 
-    status, _ = client.select(
+    status, select_response = client.select(
         quote_mailbox_name(mailbox.name), readonly=not config.mark_as_seen
     )
     if status != "OK":
@@ -521,6 +508,12 @@ def archive_mailbox(
         )
     uidnext = response_value(client, "UIDNEXT")
 
+    message_count = 0
+    for item in select_response or []:
+        if isinstance(item, bytes) and item.isdigit():
+            message_count = int(item)
+            break
+
     account_root = config.account_archive_dir
     mailbox_root = mailbox_directory(account_root / "mailboxes", mailbox)
     version_root = mailbox_root / f"uidvalidity-{uidvalidity}"
@@ -528,7 +521,7 @@ def archive_mailbox(
     journal_path = version_root / "messages.jsonl"
     close_incomplete_journal_line(journal_path)
     records = load_journal(journal_path)
-    uids = search_uids(client, uidnext)
+    uids = search_uids(client, message_count)
 
     atomic_write_json(
         mailbox_root / "mailbox.json",
