@@ -13,6 +13,21 @@ No additional Python packages are required.
 The script does not mark messages as read unless `IMAP_MARK_AS_SEEN=true` is
 set. By default it retries a dropped connection three times.
 
+## Back up multiple accounts
+
+`ARCHIVE_DIR` is the shared backup directory. Each account is automatically
+stored in its own subdirectory, using the IMAP username by default. For example:
+
+```text
+email-archive/
+  person@example.com--a1b2c3d4e5/
+  person@work.example--6f7a8b9c0d/
+```
+
+Set `IMAP_ACCOUNT_NAME=personal` or `IMAP_ACCOUNT_NAME=work` to use a friendlier
+name. A short identity is retained at the end of the directory name so that
+accounts cannot accidentally overwrite one another.
+
 ## Resume after an interruption
 
 Run the same command again. Each message is first saved atomically and then

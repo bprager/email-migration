@@ -35,6 +35,7 @@ class Config:
     host: str
     username: str
     password: str
+    account_name: str
     port: int
     use_ssl: bool
     archive_dir: Path
@@ -45,6 +46,12 @@ class Config:
     retry_attempts: int
     retry_delay_seconds: float
     verify_existing_checksums: bool
+
+    @property
+    def account_archive_dir(self) -> Path:
+        return account_directory(
+            self.archive_dir, self.host, self.username, self.account_name
+        )
 
 
 @dataclass(frozen=True)
@@ -157,10 +164,16 @@ def load_config() -> Config:
         else None
     )
     use_ssl = env_bool("IMAP_USE_SSL", True)
+    host = required_env("IMAP_HOST")
+    username = required_env("IMAP_USERNAME")
+    account_name = os.getenv("IMAP_ACCOUNT_NAME", username).strip()
+    if not account_name:
+        raise ValueError("IMAP_ACCOUNT_NAME must not be empty")
     return Config(
-        host=required_env("IMAP_HOST"),
-        username=required_env("IMAP_USERNAME"),
+        host=host,
+        username=username,
         password=required_env("IMAP_PASSWORD"),
+        account_name=account_name,
         port=env_int("IMAP_PORT", 993 if use_ssl else 143, 1),
         use_ssl=use_ssl,
         archive_dir=Path(os.getenv("ARCHIVE_DIR", "./email-archive")).expanduser(),
@@ -181,6 +194,15 @@ def safe_path_component(value: str) -> str:
     if not value:
         return "_unnamed"
     return value[:180]
+
+
+def account_directory(
+    archive_root: Path, host: str, username: str, account_name: str
+) -> Path:
+    """Return a readable, collision-resistant directory for one account."""
+    identity = f"{host.casefold()}\0{username}".encode()
+    identity_hash = hashlib.sha256(identity).hexdigest()[:10]
+    return archive_root / f"{safe_path_component(account_name)}--{identity_hash}"
 
 
 def split_mailbox_path(mailbox_name: str, delimiter: str | None) -> list[str]:
@@ -470,7 +492,8 @@ def archive_mailbox(
         )
     uidnext = response_value(client, "UIDNEXT")
 
-    mailbox_root = mailbox_directory(config.archive_dir / "mailboxes", mailbox)
+    account_root = config.account_archive_dir
+    mailbox_root = mailbox_directory(account_root / "mailboxes", mailbox)
     version_root = mailbox_root / f"uidvalidity-{uidvalidity}"
     messages_root = version_root / "messages"
     journal_path = version_root / "messages.jsonl"
@@ -482,7 +505,7 @@ def archive_mailbox(
         mailbox_root / "mailbox.json",
         {
             **asdict(mailbox),
-            "local_directory": str(mailbox_root.relative_to(config.archive_dir)),
+            "local_directory": str(mailbox_root.relative_to(account_root)),
             "current_uidvalidity": uidvalidity,
             "uidnext": uidnext,
             "message_count": len(uids),
@@ -508,7 +531,7 @@ def archive_mailbox(
                     mailbox=mailbox.name,
                     uidvalidity=uidvalidity,
                     uid=uid,
-                    filename=str(message_path.relative_to(config.archive_dir)),
+                    filename=str(message_path.relative_to(account_root)),
                     sha256=sha256_file(message_path),
                     size_bytes=message_path.stat().st_size,
                     archived_at=utc_now(),
@@ -525,7 +548,7 @@ def archive_mailbox(
                 mailbox=mailbox.name,
                 uidvalidity=uidvalidity,
                 uid=uid,
-                filename=str(message_path.relative_to(config.archive_dir)),
+                filename=str(message_path.relative_to(account_root)),
                 sha256=checksum,
                 size_bytes=len(contents),
                 archived_at=utc_now(),
@@ -573,14 +596,17 @@ def selected_mailboxes(
 
 
 def archive_once(config: Config) -> tuple[int, int]:
-    config.archive_dir.mkdir(parents=True, exist_ok=True)
+    account_root = config.account_archive_dir
+    account_root.mkdir(parents=True, exist_ok=True)
+    LOGGER.info("Backing up account %s to %s", config.account_name, account_root)
     client = connect(config)
     try:
         mailboxes = selected_mailboxes(config, list_mailboxes(client))
         atomic_write_json(
-            config.archive_dir / "archive.json",
+            account_root / "archive.json",
             {
-                "format_version": 1,
+                "format_version": 2,
+                "account_name": config.account_name,
                 "host": config.host,
                 "username": config.username,
                 "mailboxes": [asdict(mailbox) for mailbox in mailboxes],

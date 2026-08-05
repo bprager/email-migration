@@ -44,11 +44,14 @@ class FakeImap:
         raise AssertionError(f"Unexpected command: {command}")
 
 
-def make_config(archive_dir):
+def make_config(
+    archive_dir, username="person@example.test", account_name="person@example.test"
+):
     return email_backup.Config(
         host="imap.example.test",
-        username="person@example.test",
+        username=username,
         password="secret",
+        account_name=account_name,
         port=993,
         use_ssl=True,
         archive_dir=archive_dir,
@@ -104,7 +107,7 @@ class EmailBackupTests(unittest.TestCase):
             self.assertEqual((downloaded, skipped), (2, 1))
 
             mailbox_root = email_backup.mailbox_directory(
-                config.archive_dir / "mailboxes", mailbox
+                config.account_archive_dir / "mailboxes", mailbox
             )
             message_root = mailbox_root / "uidvalidity-42" / "messages"
             for uid, contents in messages.items():
@@ -119,7 +122,7 @@ class EmailBackupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             config = make_config(Path(temporary_directory))
             mailbox_root = email_backup.mailbox_directory(
-                config.archive_dir / "mailboxes", mailbox
+                config.account_archive_dir / "mailboxes", mailbox
             )
             message_path = mailbox_root / "uidvalidity-42" / "messages" / "1.eml"
             message_path.parent.mkdir(parents=True)
@@ -137,7 +140,7 @@ class EmailBackupTests(unittest.TestCase):
             config = make_config(Path(temporary_directory))
             email_backup.archive_mailbox(FakeImap(first_messages), config, mailbox)
             mailbox_root = email_backup.mailbox_directory(
-                config.archive_dir / "mailboxes", mailbox
+                config.account_archive_dir / "mailboxes", mailbox
             )
             journal = mailbox_root / "uidvalidity-42" / "messages.jsonl"
             with journal.open("ab") as handle:
@@ -154,6 +157,46 @@ class EmailBackupTests(unittest.TestCase):
             )
             self.assertEqual(final_client.fetches, [])
             self.assertEqual((downloaded, skipped), (0, 2))
+
+    def test_different_users_have_separate_archive_directories(self):
+        mailbox = email_backup.MailboxInfo("INBOX", "/", [], True)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            archive_root = Path(temporary_directory)
+            personal = make_config(
+                archive_root,
+                username="person@example.test",
+                account_name="email",
+            )
+            work = make_config(
+                archive_root,
+                username="person@work.test",
+                account_name="email",
+            )
+
+            email_backup.archive_mailbox(
+                FakeImap({"1": b"Personal message"}), personal, mailbox
+            )
+            email_backup.archive_mailbox(
+                FakeImap({"1": b"Work message"}), work, mailbox
+            )
+
+            self.assertNotEqual(personal.account_archive_dir, work.account_archive_dir)
+            self.assertTrue(personal.account_archive_dir.name.startswith("email--"))
+            self.assertTrue(work.account_archive_dir.name.startswith("email--"))
+            personal_message = (
+                email_backup.mailbox_directory(
+                    personal.account_archive_dir / "mailboxes", mailbox
+                )
+                / "uidvalidity-42/messages/1.eml"
+            )
+            work_message = (
+                email_backup.mailbox_directory(
+                    work.account_archive_dir / "mailboxes", mailbox
+                )
+                / "uidvalidity-42/messages/1.eml"
+            )
+            self.assertEqual(personal_message.read_bytes(), b"Personal message")
+            self.assertEqual(work_message.read_bytes(), b"Work message")
 
 
 if __name__ == "__main__":
