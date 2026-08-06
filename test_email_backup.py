@@ -142,16 +142,16 @@ class EmailBackupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             config = make_config(Path(temporary_directory))
             interrupted_client = FakeImap(messages, interrupt_on_uid="2")
-            with self.assertRaises(imaplib.IMAP4.abort):
-                email_backup.archive_mailbox(interrupted_client, config, mailbox)
-            self.assertEqual(interrupted_client.fetches, ["1", "2"])
-
             resumed_client = FakeImap(messages)
-            downloaded, skipped = email_backup.archive_mailbox(
-                resumed_client, config, mailbox
-            )
+            with mock.patch.object(
+                email_backup, "connect", return_value=resumed_client
+            ):
+                downloaded, skipped, failed = email_backup.archive_mailbox(
+                    interrupted_client, config, mailbox
+                )
+            self.assertEqual(interrupted_client.fetches, ["1", "2"])
             self.assertEqual(resumed_client.fetches, ["2", "3"])
-            self.assertEqual((downloaded, skipped), (2, 1))
+            self.assertEqual((downloaded, skipped, failed), (3, 0, 0))
 
             mailbox_root = email_backup.mailbox_directory(
                 config.account_archive_dir / "mailboxes", mailbox
@@ -176,9 +176,38 @@ class EmailBackupTests(unittest.TestCase):
             message_path.write_bytes(messages["1"])
 
             client = FakeImap(messages)
-            downloaded, skipped = email_backup.archive_mailbox(client, config, mailbox)
+            downloaded, skipped, failed = email_backup.archive_mailbox(
+                client, config, mailbox
+            )
             self.assertEqual(client.fetches, [])
-            self.assertEqual((downloaded, skipped), (0, 1))
+            self.assertEqual((downloaded, skipped, failed), (0, 1, 0))
+
+    def test_unreadable_message_is_recorded_and_later_messages_continue(self):
+        messages = {"1": b"First", "2": b"Broken", "3": b"Third"}
+        mailbox = email_backup.MailboxInfo("INBOX", "/", [], True)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = make_config(Path(temporary_directory))
+            first_client = FakeImap(messages, interrupt_on_uid="2")
+            confirmation_client = FakeImap(messages, interrupt_on_uid="2")
+            continuation_client = FakeImap(messages)
+            with mock.patch.object(
+                email_backup,
+                "connect",
+                side_effect=[confirmation_client, continuation_client],
+            ):
+                downloaded, skipped, failed = email_backup.archive_mailbox(
+                    first_client, config, mailbox
+                )
+
+            self.assertEqual((downloaded, skipped, failed), (2, 0, 1))
+            self.assertEqual(continuation_client.fetches, ["3"])
+            mailbox_root = email_backup.mailbox_directory(
+                config.account_archive_dir / "mailboxes", mailbox
+            )
+            failures = (mailbox_root / "uidvalidity-42" / "failures.jsonl").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('"uid": "2"', failures)
 
     def test_truncated_journal_does_not_hide_later_progress(self):
         first_messages = {"1": b"First"}
@@ -199,11 +228,11 @@ class EmailBackupTests(unittest.TestCase):
             self.assertEqual(resumed_client.fetches, ["2"])
 
             final_client = FakeImap(all_messages)
-            downloaded, skipped = email_backup.archive_mailbox(
+            downloaded, skipped, failed = email_backup.archive_mailbox(
                 final_client, config, mailbox
             )
             self.assertEqual(final_client.fetches, [])
-            self.assertEqual((downloaded, skipped), (0, 2))
+            self.assertEqual((downloaded, skipped, failed), (0, 2, 0))
 
     def test_different_users_have_separate_archive_directories(self):
         mailbox = email_backup.MailboxInfo("INBOX", "/", [], True)

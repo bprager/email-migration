@@ -413,6 +413,28 @@ def append_journal(handle: BinaryIO, record: MessageRecord) -> None:
     os.fsync(handle.fileno())
 
 
+def append_failure(
+    handle: BinaryIO, mailbox: str, uidvalidity: str, uid: str, error: BaseException
+) -> None:
+    line = (
+        json.dumps(
+            {
+                "failed_at": utc_now(),
+                "mailbox": mailbox,
+                "uidvalidity": uidvalidity,
+                "uid": uid,
+                "error": str(error),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+        + b"\n"
+    )
+    handle.write(line)
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
 def response_value(client: imaplib.IMAP4, name: str) -> str | None:
     status, values = client.response(name)
     if status != name or not values:
@@ -553,10 +575,10 @@ def save_message(path: Path, contents: bytes) -> str:
 
 def archive_mailbox(
     client: imaplib.IMAP4, config: Config, mailbox: MailboxInfo
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     if any(flag.lower() == r"\noselect" for flag in mailbox.flags):
         LOGGER.info("Skipping non-selectable mailbox %s", mailbox.name)
-        return 0, 0
+        return 0, 0, 0
 
     status, select_response = client.select(
         quote_mailbox_name(mailbox.name), readonly=not config.mark_as_seen
@@ -582,6 +604,7 @@ def archive_mailbox(
     version_root = mailbox_root / f"uidvalidity-{uidvalidity}"
     messages_root = version_root / "messages"
     journal_path = version_root / "messages.jsonl"
+    failures_path = version_root / "failures.jsonl"
     close_incomplete_journal_line(journal_path)
     records = load_journal(journal_path)
     uids = enumerate_uids(client, config, mailbox, message_count)
@@ -607,9 +630,10 @@ def archive_mailbox(
 
     downloaded = 0
     skipped = 0
+    failed = 0
     version_root.mkdir(parents=True, exist_ok=True)
     try:
-        with journal_path.open("ab") as journal:
+        with journal_path.open("ab") as journal, failures_path.open("ab") as failures:
             for position, uid in enumerate(uids, start=1):
                 message_path = messages_root / f"{uid}.eml"
                 record = records.get(uid)
@@ -637,7 +661,38 @@ def archive_mailbox(
                     )
                     continue
 
-                contents = fetch_message(download_client, uid, config.mark_as_seen)
+                try:
+                    contents = fetch_message(download_client, uid, config.mark_as_seen)
+                except (imaplib.IMAP4.abort, OSError, TimeoutError):
+                    LOGGER.warning(
+                        "%s: connection failed for UID %s; confirming on a fresh connection",
+                        mailbox.name,
+                        uid,
+                    )
+                    download_client = reconnect_selected_mailbox(
+                        download_client, config, mailbox, uidvalidity
+                    )
+                    refreshed_connection = True
+                    try:
+                        contents = fetch_message(
+                            download_client, uid, config.mark_as_seen
+                        )
+                    except (imaplib.IMAP4.abort, OSError, TimeoutError) as second_error:
+                        append_failure(
+                            failures, mailbox.name, uidvalidity, uid, second_error
+                        )
+                        failed += 1
+                        LOGGER.error(
+                            "%s: could not archive UID %s after two independent attempts: %s",
+                            mailbox.name,
+                            uid,
+                            second_error,
+                        )
+                        download_client = reconnect_selected_mailbox(
+                            download_client, config, mailbox, uidvalidity
+                        )
+                        refreshed_connection = True
+                        continue
                 checksum = save_message(message_path, contents)
                 new_record = MessageRecord(
                     mailbox=mailbox.name,
@@ -666,7 +721,7 @@ def archive_mailbox(
                 download_client.logout()
             except (imaplib.IMAP4.error, OSError):
                 pass
-    return downloaded, skipped
+    return downloaded, skipped, failed
 
 
 def connect(config: Config) -> imaplib.IMAP4:
@@ -700,7 +755,7 @@ def selected_mailboxes(
     return [by_name[name] for name in config.folders]
 
 
-def archive_once(config: Config) -> tuple[int, int]:
+def archive_once(config: Config) -> tuple[int, int, int]:
     account_root = config.account_archive_dir
     account_root.mkdir(parents=True, exist_ok=True)
     LOGGER.info("Backing up account %s to %s", config.account_name, account_root)
@@ -726,21 +781,25 @@ def archive_once(config: Config) -> tuple[int, int]:
 
     downloaded = 0
     skipped = 0
+    failed = 0
     for mailbox in mailboxes:
         mailbox_client = connect(config)
         try:
-            new_count, skipped_count = archive_mailbox(mailbox_client, config, mailbox)
+            new_count, skipped_count, failed_count = archive_mailbox(
+                mailbox_client, config, mailbox
+            )
             downloaded += new_count
             skipped += skipped_count
+            failed += failed_count
         finally:
             try:
                 mailbox_client.logout()
             except (imaplib.IMAP4.error, OSError):
                 pass
-    return downloaded, skipped
+    return downloaded, skipped, failed
 
 
-def run_with_retries(config: Config) -> tuple[int, int]:
+def run_with_retries(config: Config) -> tuple[int, int, int]:
     for attempt in range(1, config.retry_attempts + 1):
         try:
             return archive_once(config)
@@ -777,7 +836,7 @@ def main() -> int:
         signal.signal(signal.SIGTERM, _interrupt_handler)
     try:
         config = load_config()
-        downloaded, skipped = run_with_retries(config)
+        downloaded, skipped, failed = run_with_retries(config)
     except KeyboardInterrupt:
         LOGGER.warning(
             "Backup interrupted. Run the same command to continue where it stopped."
@@ -786,6 +845,15 @@ def main() -> int:
     except (ValueError, RuntimeError, imaplib.IMAP4.error, OSError) as exc:
         LOGGER.error("Backup failed: %s", exc)
         return 1
+    if failed:
+        LOGGER.error(
+            "Backup finished with missing messages: %s downloaded, %s already complete, "
+            "%s unavailable from the server",
+            downloaded,
+            skipped,
+            failed,
+        )
+        return 2
     LOGGER.info(
         "Backup complete: %s downloaded, %s already complete", downloaded, skipped
     )
