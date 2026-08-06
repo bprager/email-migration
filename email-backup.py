@@ -631,6 +631,7 @@ def archive_mailbox(
     downloaded = 0
     skipped = 0
     failed = 0
+    consecutive_content_failures = 0
     version_root.mkdir(parents=True, exist_ok=True)
     try:
         with journal_path.open("ab") as journal, failures_path.open("ab") as failures:
@@ -682,17 +683,25 @@ def archive_mailbox(
                             failures, mailbox.name, uidvalidity, uid, second_error
                         )
                         failed += 1
+                        consecutive_content_failures += 1
                         LOGGER.error(
                             "%s: could not archive UID %s after two independent attempts: %s",
                             mailbox.name,
                             uid,
                             second_error,
                         )
+                        if consecutive_content_failures >= 3:
+                            raise RuntimeError(
+                                "The server refused message contents for three "
+                                "consecutive messages; stopping to avoid falsely "
+                                "classifying the mailbox as unreadable"
+                            ) from second_error
                         download_client = reconnect_selected_mailbox(
                             download_client, config, mailbox, uidvalidity
                         )
                         refreshed_connection = True
                         continue
+                consecutive_content_failures = 0
                 checksum = save_message(message_path, contents)
                 new_record = MessageRecord(
                     mailbox=mailbox.name,
