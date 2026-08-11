@@ -48,3 +48,30 @@ calculated and stored when messages are first saved.
 Run `python -m unittest -v` to exercise mailbox parsing, international folder
 names, interruption recovery, and restart behavior without contacting a mail
 server.
+
+## Import a preserved Thunderbird mailbox
+
+When the server cannot return message contents but Thunderbird already has a
+complete offline copy, first preserve the account directory from Thunderbird's
+`ImapMail` profile. Then convert that stable copy into individual messages:
+
+```sh
+python thunderbird-import.py \
+  --source /path/to/preserved/account \
+  --output /path/to/account/thunderbird-local \
+  --account person@example.com
+```
+
+Each folder is converted from Thunderbird's mailbox format into sharded `.eml`
+files. Progress is journaled throughout, and repeating the same command resumes
+without rewriting completed messages.
+
+After conversion, independently verify every message file against its recorded
+size and checksum:
+
+```sh
+python thunderbird-import.py \
+  --output /path/to/account/thunderbird-local \
+  --verify-only \
+  --progress-every 10000
+```
